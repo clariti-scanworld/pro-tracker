@@ -19,7 +19,10 @@
  */
 
 var SPREADSHEET_ID = '1RbZvifukgd-MaX-bUsu4nuyXQP6VrciZ0Y2vuN2A7p0'; // Clariti Marketing 2.0
-var TZ = 'Asia/Kolkata';
+var TZ = 'Asia/Kolkata';         // "today" is the India date
+// Sheet dates (and new Date(y, m, d)) are midnight in the script/sheet time zone (Asia/Singapore).
+// Formatting them in India time moved every date back a day (21:30 the day before), so format them in their own zone.
+var DATE_TZ = Session.getScriptTimeZone();
 var CACHE_SECONDS = 600;          // totals are rebuilt at most every 10 minutes
 var FIRST_MONTH = '2026-06';      // Hodo data starts 04/06/2026
 var VISIT_WEEKS = 8;
@@ -123,8 +126,9 @@ function toDate_(v) {
   return null;
 }
 
-function ymd_(d) { return d ? Utilities.formatDate(d, TZ, 'yyyy-MM-dd') : ''; }
-function ym_(d) { return d ? Utilities.formatDate(d, TZ, 'yyyy-MM') : ''; }
+function ymd_(d) { return d ? Utilities.formatDate(d, DATE_TZ, 'yyyy-MM-dd') : ''; }
+function ym_(d) { return d ? Utilities.formatDate(d, DATE_TZ, 'yyyy-MM') : ''; }
+function todayYmd_(now) { return Utilities.formatDate(now, TZ, 'yyyy-MM-dd'); }
 
 // MRI Performance: row 1 labels, row 2 values (A data-up-to, B target, C so far, D projected, E gap), row 3 revenue.
 function headlineMri_(v) {
@@ -295,12 +299,12 @@ function majorDoctors_(mriRows, usgRows) {
 
 // Visits today (IST) and the list for the latest day that has visits. No phone numbers or discussion notes are sent.
 function visitDay_(v, shown, now) {
-  if (v.length < 2) return { today: ymd_(now), todayCount: 0, day: '', rows: [] };
+  if (v.length < 2) return { today: todayYmd_(now), todayCount: 0, day: '', rows: [] };
   var head = v[0].map(function (x) { return String(x).trim(); });
   var col = function (n) { return head.indexOf(n); };
   var iDate = col('Date'), iIn = col('Reached Time (In)'), iDoc = col('Doctor Name'), iMet = col('Met Status'),
     iFac = col('Facility / Type'), iExec = col('Executive');
-  var today = ymd_(now), latest = '', byDay = {};
+  var today = todayYmd_(now), latest = '', byDay = {};
   for (var i = 1; i < v.length; i++) {
     var d = ymd_(toDate_(v[i][iDate]));
     if (!d || d > today) continue;
