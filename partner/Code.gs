@@ -89,9 +89,12 @@ function buildInsights_(ss) {
   out.mriDoctors = doctorTable_(values_(ss, 'MRI Performance'));
   out.usgDoctors = doctorTable_(values_(ss, 'USG Performance'));
   out.referrers = { mri: referrerInsights_(out.mriDoctors.rows), usg: referrerInsights_(out.usgDoctors.rows) };
+  out.majorDoctors = majorDoctors_(out.mriDoctors.rows, out.usgDoctors.rows);
   out.mriDoctors.rows = out.mriDoctors.rows.slice(0, 15);   // furthest behind first (sheet order)
   out.usgDoctors.rows = out.usgDoctors.rows.slice(0, 15);
-  out.visits = visits_(values_(ss, 'Visit Data'), now);
+  var visitRows = values_(ss, 'Visit Data');
+  out.visits = visits_(visitRows, now);
+  out.visitDay = visitDay_(visitRows, displayValues_(ss, 'Visit Data'), now);
   out.caseLists = caseLists_(values_(ss, 'Case Lists'));
   return out;
 }
@@ -99,6 +102,11 @@ function buildInsights_(ss) {
 function values_(ss, name) {
   var sh = ss.getSheetByName(name);
   return sh ? sh.getDataRange().getValues() : [];
+}
+
+function displayValues_(ss, name) {
+  var sh = ss.getSheetByName(name);
+  return sh ? sh.getDataRange().getDisplayValues() : [];
 }
 
 function num_(v) {
@@ -152,13 +160,17 @@ function doctorTable_(v) {
   if (h < 0) return { lastMonthLabel: '', rows: [] };
   var head = v[h].map(function (x) { return String(x).trim(); });
   var iLastVisit = head.indexOf('Last visit');
+  var iLastList = head.indexOf('Last case list');
+  var iListStatus = head.indexOf('Latest case list (Sanu)');
   var rows = [];
   for (var r = h + 1; r < v.length; r++) {
     var name = String(v[r][0] || '').trim();
     if (!name) continue;
     var lv = iLastVisit >= 0 ? toDate_(v[r][iLastVisit]) : null;
     rows.push({ doctor: name, lastMonth: num_(v[r][1]), potential: num_(v[r][2]), expected: num_(v[r][3]),
-      soFar: num_(v[r][4]), gap: num_(v[r][5]), lastVisit: ymd_(lv) });
+      soFar: num_(v[r][4]), gap: num_(v[r][5]), lastVisit: ymd_(lv),
+      lastCaseList: iLastList >= 0 ? ymd_(toDate_(v[r][iLastList])) : '',
+      caseListStatus: iListStatus >= 0 ? String(v[r][iListStatus] || '').trim() : '' });
   }
   return { lastMonthLabel: head[1] || 'Last month', rows: rows };
 }
@@ -257,6 +269,51 @@ function visits_(v, now) {
     bag[who] = (bag[who] || 0) + 1;
   }
   return { weeks: weeks, people: Object.keys(people).sort(), metThisMonth: monthMet };
+}
+
+// Biggest referrers last month (MRI + USG cases together), with last PRO visit and case-list status.
+var MAJOR_N = 15;
+function majorDoctors_(mriRows, usgRows) {
+  var by = {};
+  var add = function (rows, kind) {
+    rows.forEach(function (r) {
+      if (r.doctor.toUpperCase() === 'SELF') return;
+      var d = by[r.doctor] || (by[r.doctor] = { doctor: r.doctor, mriLast: 0, usgLast: 0, mriSoFar: 0, usgSoFar: 0,
+        lastVisit: '', lastCaseList: '', caseListStatus: '' });
+      d[kind + 'Last'] = r.lastMonth; d[kind + 'SoFar'] = r.soFar;
+      if (r.lastVisit > d.lastVisit) d.lastVisit = r.lastVisit;
+      if (r.lastCaseList > d.lastCaseList) d.lastCaseList = r.lastCaseList;
+      if (!d.caseListStatus && r.caseListStatus) d.caseListStatus = r.caseListStatus;
+    });
+  };
+  add(mriRows, 'mri'); add(usgRows, 'usg');
+  return Object.keys(by).map(function (k) { return by[k]; })
+    .filter(function (d) { return d.mriLast + d.usgLast > 0; })
+    .sort(function (a, b) { return (b.mriLast + b.usgLast) - (a.mriLast + a.usgLast); })
+    .slice(0, MAJOR_N);
+}
+
+// Visits today (IST) and the list for the latest day that has visits. No phone numbers or discussion notes are sent.
+function visitDay_(v, shown, now) {
+  if (v.length < 2) return { today: ymd_(now), todayCount: 0, day: '', rows: [] };
+  var head = v[0].map(function (x) { return String(x).trim(); });
+  var col = function (n) { return head.indexOf(n); };
+  var iDate = col('Date'), iIn = col('Reached Time (In)'), iDoc = col('Doctor Name'), iMet = col('Met Status'),
+    iFac = col('Facility / Type'), iExec = col('Executive');
+  var today = ymd_(now), latest = '', byDay = {};
+  for (var i = 1; i < v.length; i++) {
+    var d = ymd_(toDate_(v[i][iDate]));
+    if (!d || d > today) continue;
+    // Use the time as shown in the sheet: time-only cells read as 1899 dates, whose old timezone offset shifts minutes.
+    var time = String((shown[i] && shown[i][iIn]) || '').trim();
+    var who = String(v[i][iExec] || '').trim().split(/\s+/)[0];
+    who = who ? who.charAt(0).toUpperCase() + who.slice(1).toLowerCase() : '';
+    (byDay[d] = byDay[d] || []).push({ time: time, doctor: String(v[i][iDoc] || '').trim(),
+      facility: String(v[i][iFac] || '').trim(), pro: who, met: /^met/i.test(String(v[i][iMet] || '').trim()) });
+    if (d > latest) latest = d;
+  }
+  var rows = (byDay[latest] || []).sort(function (a, b) { return a.time < b.time ? -1 : 1; });
+  return { today: today, todayCount: (byDay[today] || []).length, day: latest, rows: rows.slice(0, 60), dayCount: rows.length };
 }
 
 // Case Lists: count of the latest status per doctor (no IC amounts).
