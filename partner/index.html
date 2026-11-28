@@ -188,14 +188,16 @@ function tokenValid(t) {
   try { var p = JSON.parse(atob(t.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))); return p.exp * 1000 > Date.now() + 60000; } catch (e) { return false; }
 }
 
-function showSignIn(msg) {
+function showSignIn(msg, denied) {
   gate('Partner insights', msg || 'Sign in with the Google account Deepak added for you.', false);
   var tries = 0;
   (function wait() {
     if (window.google && google.accounts && google.accounts.id) {
-      google.accounts.id.initialize({ client_id: GOOGLE_CLIENT_ID, callback: onCredential, auto_select: true, itp_support: true });
+      // After a denied account, stop auto sign-in so it can't loop on the same account; let the person pick another.
+      if (denied) { google.accounts.id.cancel(); google.accounts.id.disableAutoSelect(); }
+      google.accounts.id.initialize({ client_id: GOOGLE_CLIENT_ID, callback: onCredential, auto_select: !denied, itp_support: true });
       google.accounts.id.renderButton($('gbtn'), { theme: 'filled_blue', size: 'large', shape: 'pill', text: 'signin_with' });
-      google.accounts.id.prompt();
+      if (!denied) google.accounts.id.prompt();
     } else if (tries++ < 50) setTimeout(wait, 100);
     else $('gateMsg').textContent = 'Could not load Google sign-in. Check the connection and reload.';
   })();
@@ -210,7 +212,7 @@ function load(body) {
     .then(function (res) {
       if (res.status === 'success') return show(res.data);
       ss(TOKEN_KEY, null);
-      if (res.status === 'denied') return showSignIn(res.error);
+      if (res.status === 'denied') return showSignIn(res.error, true);
       gate('Something went wrong', res.error || 'Please try again later.');
     })
     .catch(function () { gate('No connection', 'Could not reach the data. Check the internet connection and pull down to reload.'); });
