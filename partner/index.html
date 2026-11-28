@@ -65,7 +65,7 @@
   .list li:first-child { border-top: 0; }
   .list .nm { flex: 1; min-width: 0; }
   .list .nm b { display: block; font-weight: 600; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .list .nm span { font-size: 12px; color: var(--muted); }
+  .list .nm span { display: block; font-size: 12px; color: var(--muted); }
   .list .num { text-align: right; font-variant-numeric: tabular-nums; font-weight: 700; min-width: 44px; }
   .list .num span { display: block; font-size: 11.5px; color: var(--muted); font-weight: 400; }
   .stats { display: flex; gap: 10px; margin-bottom: 12px; }
@@ -79,6 +79,10 @@
     animation: spin .8s linear infinite; margin: 0 auto 14px; }
   @keyframes spin { to { transform: rotate(360deg); } }
   #gbtn { display: inline-block; margin-top: 18px; }
+  details summary { cursor: pointer; list-style: none; }
+  details summary::-webkit-details-marker { display: none; }
+  details summary::after { content: '▾'; float: right; color: var(--muted); }
+  details[open] summary::after { content: '▴'; }
   .demo-flag { background: #f59e0b; color: #111; text-align: center; font-size: 12.5px; font-weight: 600; padding: 4px; }
 </style>
 </head>
@@ -93,6 +97,7 @@
   </div>
   <nav class="tabs hidden" id="tabs">
     <a href="#overview" class="on">Overview</a>
+    <a href="#visits">Visits</a>
     <a href="#trend">Trend</a>
     <a href="#referrers">Referrers</a>
     <a href="#behind">Behind potential</a>
@@ -112,6 +117,14 @@
     <h2 id="overview">This month <span id="monthName"></span></h2>
     <div class="grid" id="kpis"></div>
     <p class="note" id="freshness"></p>
+
+    <h2 id="visits">Visits</h2>
+    <div class="stats" id="visitStats"></div>
+    <div class="card"><details id="dayDetails"><summary><b id="dayTitle">Visits</b> <span class="note" id="daySub"></span></summary>
+      <ul class="list" id="dayList"></ul></details></div>
+    <div class="card"><b>Major doctors</b> <span class="note" id="majorSub"></span>
+      <ul class="list" id="majorList"></ul>
+      <p class="note">Last visit is the latest PRO app visit. Case list shows the status of the doctor's latest list in the Case Lists tab, and the date the list was last shared on a visit.</p></div>
 
     <h2 id="trend">Month by month</h2>
     <div class="card chart">
@@ -224,7 +237,7 @@ function show(d) {
   var age = daysAgo(d.dataUpTo);
   $('freshness').innerHTML = 'Bills up to <b>' + esc(fmtDate(d.dataUpTo)) + '</b>' + (age > 2 ? ' <span class="pill warn">' + age + ' days old</span>' : '') +
     '. The sheet is refreshed from Hodo by hand, so the last few days may be missing.';
-  renderKpis(d); renderTrend(); renderRef(); renderGap(); renderVisits(d); renderCaseLists(d);
+  renderKpis(d); renderVisitDay(d); renderMajor(d); renderTrend(); renderRef(); renderGap(); renderVisits(d); renderCaseLists(d);
 }
 
 function fmtDate(iso) { if (!iso) return '—'; var p = iso.split('-'); return new Date(+p[0], +p[1] - 1, +p[2]).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }); }
@@ -341,6 +354,49 @@ function renderVisits(d) {
   $('visitChart').innerHTML = svg;
   var notMet = weeks.reduce(function (s, w) { return s + Object.keys(w.notMet).reduce(function (a, k) { return a + w.notMet[k]; }, 0); }, 0);
   $('visitLegend').innerHTML = legend(series, 'Doctor met, by week starting Monday · ' + notMet + ' more visits where the doctor wasn\'t available');
+}
+
+function renderVisitDay(d) {
+  var v = d.visitDay || { rows: [] }, rows = v.rows || [];
+  var met = rows.filter(function (r) { return r.met; }).length;
+  var byPro = {}; rows.forEach(function (r) { if (r.pro) byPro[r.pro] = (byPro[r.pro] || 0) + 1; });
+  var proTxt = Object.keys(byPro).map(function (k) { return k + ' ' + byPro[k]; }).join(' · ');
+  var isToday = v.day && v.day === v.today;
+  $('visitStats').innerHTML =
+    '<div class="card kpi"><div class="lab">Visits today</div><div class="val">' + fmtN(v.todayCount) + '</div><div class="sub">' + esc(fmtDate(v.today)) + '</div></div>' +
+    '<div class="card kpi"><div class="lab">' + (isToday ? 'Doctor met today' : 'Last visit day') + '</div><div class="val">' + (isToday ? met : (v.day ? esc(fmtDate(v.day).replace(/ \d{4}$/, '')) : '—')) + '</div>' +
+    '<div class="sub">' + (v.day ? fmtN(v.dayCount) + ' visits, ' + met + ' met' + (proTxt ? ' · ' + esc(proTxt) : '') : 'No visits yet') + '</div></div>';
+  $('dayTitle').textContent = isToday ? 'Today\'s visits' : 'Visits on ' + fmtDate(v.day);
+  $('daySub').textContent = rows.length ? rows.length + (rows.length === 1 ? ' visit' : ' visits') + ' · tap to see' : '';
+  $('dayList').innerHTML = rows.length ? rows.map(function (r) {
+    return '<li><div class="nm"><b>' + esc(r.doctor) + '</b><span>' + esc([r.time, r.facility, r.pro].filter(String).join(' · ')) + '</span></div>' +
+      '<div class="num"><span class="pill ' + (r.met ? 'good' : 'warn') + '">' + (r.met ? 'Met' : 'Not met') + '</span></div></li>';
+  }).join('') : '<li><span class="note">No visits recorded.</span></li>';
+}
+
+function caseListPill(s) {
+  if (!s) return '<span class="pill warn">No list yet</span>';
+  var m = s.match(/pending (\d+) days?/i);
+  if (m) return '<span class="pill bad">Pending ' + m[1] + 'd</span>';
+  if (/shared/i.test(s)) return '<span class="pill good">Shared</span>';
+  if (/not visited/i.test(s)) return '<span class="pill bad">Not visited</span>';
+  return '<span class="pill warn">' + esc(s.split(':').pop().trim()) + '</span>';
+}
+
+function renderMajor(d) {
+  var rows = d.majorDoctors || [], label = ((d.mriDoctors || {}).lastMonthLabel || 'Last month').replace(/ cases$/i, '');
+  $('majorSub').textContent = rows.length ? 'top ' + rows.length + ' by ' + label + ' cases' : '';
+  $('majorList').innerHTML = rows.length ? rows.map(function (r) {
+    var a = daysAgo(r.lastVisit), late = a == null || a > 14;
+    var period = r.caseListStatus ? r.caseListStatus.split(':')[0] : '';
+    var parts = [];
+    if (r.mriLast || r.mriSoFar) parts.push('MRI ' + r.mriSoFar + ' (' + label + ': ' + r.mriLast + ')');
+    if (r.usgLast || r.usgSoFar) parts.push('USG ' + r.usgSoFar + ' (' + label + ': ' + r.usgLast + ')');
+    return '<li><div class="nm"><b>' + esc(r.doctor) + '</b><span>' + esc(parts.join(' · ')) + '</span>' +
+      '<span' + (late ? ' style="color:var(--warn)"' : '') + '>' + visitNote(r.lastVisit) +
+      (r.lastCaseList ? ' · list shared on visit ' + esc(fmtDate(r.lastCaseList).replace(/ \d{4}$/, '')) : '') + '</span></div>' +
+      '<div class="num">' + caseListPill(r.caseListStatus) + (period ? '<span>' + esc(period) + '</span>' : '') + '</div></li>';
+  }).join('') : '<li><span class="note">No referring doctors yet.</span></li>';
 }
 
 function renderCaseLists(d) {
