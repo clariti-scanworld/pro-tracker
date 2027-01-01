@@ -4329,6 +4329,35 @@ function formatDocNameWithDR(name) {
   return str ? ("DR " + str) : "";
 }
 
+// Next free Doctor ID, e.g. D0533. Based on the highest D-number already in the ID column,
+// never on the row number, so gaps, blanks or plain numbers in the sheet cannot cause a clash.
+function nextDoctorId(docSheet, idCol) {
+  var lastRow = docSheet.getLastRow();
+  var max = -1;
+  if (lastRow >= 2) {
+    var ids = docSheet.getRange(2, idCol, lastRow - 1, 1).getValues();
+    for (var i = 0; i &lt; ids.length; i++) {
+      var m = (ids[i][0] || "").toString().trim().match(/^D(\d+)$/i);
+      if (m) max = Math.max(max, parseInt(m[1], 10));
+    }
+  }
+  var next = String(max + 1);
+  while (next.length &lt; 4) next = "0" + next;
+  return "D" + next;
+}
+
+// Value for the first column of a new doctor row: a Doctor ID when the sheet has a
+// "Doctor ID" column, otherwise the plain serial number used by the older S.No layout.
+function newDoctorRowId(docSheet, colMap, row) {
+  return colMap.usesDoctorId ? nextDoctorId(docSheet, colMap.sno) : (row - 1);
+}
+
+// Sheets with a "Doctor ID" column store names without "DR "; the Doctor Identifier formula adds it.
+function doctorNameForSheet(name, colMap) {
+  var withDr = formatDocNameWithDR(name);
+  return colMap.usesDoctorId ? withDr.replace(/^DR /, "") : withDr;
+}
+
 // Standard Consecutive Headers for Doctors (Col A to Col L)
 var STANDARD_DOCTOR_HEADERS = [
   "S.No",
@@ -4476,6 +4505,7 @@ function resolveColMap(docSheet) {
     assignedPro: 12
   };
 
+  colMap.usesDoctorId = false;
   var foundAssignedPro = false;
   for (var c = 0; c &lt; headerRow.length; c++) {
     var hText = (headerRow[c] || "").toString().trim().toLowerCase();
@@ -4484,6 +4514,13 @@ function resolveColMap(docSheet) {
 
     if (hText === "s.no" || hText === "sno" || hText === "id" || hText === "sl.no") {
       colMap.sno = col1Based;
+    } else if (hText === "doctor id") {
+      colMap.sno = col1Based;
+      colMap.usesDoctorId = true;
+    } else if (hText === "doctor identifier") {
+      continue; // filled by a formula in the sheet; never write here
+    } else if (hText.indexOf("best") !== -1 || hText.indexOf("meet") !== -1) {
+      colMap.bestTime = col1Based; // before "doctor": the header can be "Best time to meet doctor"
     } else if (hText.indexOf("doctor") !== -1 || hText === "name" || hText === "dr name") {
       colMap.name = col1Based;
     } else if (hText.indexOf("special") !== -1 || hText.indexOf("dept") !== -1) {
@@ -4494,13 +4531,11 @@ function resolveColMap(docSheet) {
       colMap.phone = col1Based;
     } else if (hText.indexOf("timing") !== -1 || hText.indexOf("op") !== -1 || hText.indexOf("hours") !== -1) {
       colMap.opTimings = col1Based;
-    } else if (hText.indexOf("best") !== -1 || hText.indexOf("meet") !== -1) {
-      colMap.bestTime = col1Based;
     } else if (hText.indexOf("priority") !== -1) {
       colMap.priority = col1Based;
-    } else if (hText === "latitude" || hText === "lat") {
+    } else if (hText.indexOf("latitude") !== -1 || hText === "lat") {
       colMap.lat = col1Based;
-    } else if (hText === "longitude" || hText === "lng" || hText === "long") {
+    } else if (hText.indexOf("longitude") !== -1 || hText === "lng" || hText === "long") {
       colMap.lng = col1Based;
     } else if (hText.indexOf("map") !== -1 || hText.indexOf("link") !== -1) {
       colMap.mapUrl = col1Based;
@@ -4873,19 +4908,23 @@ function handleRequest(data) {
 
   // 2. Add New Doctor (Fills consecutively from Col B onwards, ending in Assigned PRO)
   if (action === 'add_doctor') {
+    // One add at a time, so two PROs saving together cannot get the same row or Doctor ID
+    var addLock = LockService.getScriptLock();
     try {
+      addLock.waitLock(20000);
       var docSheet = getDoctorSheet();
       var colMap = resolveColMap(docSheet);
       var newRow = docSheet.getLastRow() + 1;
 
-      var docName = formatDocNameWithDR(data.doctor_name || data.name);
+      var docName = doctorNameForSheet(data.doctor_name || data.name, colMap);
+      var newId = newDoctorRowId(docSheet, colMap, newRow);
       var lat = (data.latitude !== undefined && data.latitude !== "") ? data.latitude : "";
       var lng = (data.longitude !== undefined && data.longitude !== "") ? data.longitude : "";
       var locationLink = (lat && lng) ? ("https://www.google.com/maps?q=" + lat + "," + lng) : (data.location_link || "");
       var assignedPro = (data.assigned_pro || data.rep_name || "").toString().trim();
 
-      // Col A (1): S.No
-      docSheet.getRange(newRow, colMap.sno).setValue(newRow - 1);
+      // Col A (1): Doctor ID (or S.No in the older layout)
+      docSheet.getRange(newRow, colMap.sno).setValue(newId);
       // Col B (2): Doctor Name (Auto-adds "DR ")
       docSheet.getRange(newRow, colMap.name).setValue(docName);
       // Col C (3): Speciality
@@ -4913,17 +4952,23 @@ function handleRequest(data) {
         status: "success",
         message: "Doctor " + docName + " added successfully at row " + newRow + " with Assigned PRO: " + (assignedPro || "None"),
         sheet_row: newRow,
+        doctor_id: newId,
         doctor_name: docName,
         assigned_pro: assignedPro
       });
     } catch (err) {
       return jsonResponse({ status: "error", message: err.toString() });
+    } finally {
+      try { SpreadsheetApp.flush(); } catch (eFlush) {}
+      addLock.releaseLock();
     }
   }
 
   // 3. Edit Existing Doctor
   if (action === 'edit_doctor') {
+    var editLock = LockService.getScriptLock();
     try {
+      editLock.waitLock(20000);
       var docSheet = getDoctorSheet();
       var colMap = resolveColMap(docSheet);
       var targetRow = null;
@@ -4947,11 +4992,11 @@ function handleRequest(data) {
 
       if (!targetRow) {
         targetRow = docSheet.getLastRow() + 1;
-        docSheet.getRange(targetRow, colMap.sno).setValue(targetRow - 1);
+        docSheet.getRange(targetRow, colMap.sno).setValue(newDoctorRowId(docSheet, colMap, targetRow));
       }
 
       if (data.doctor_name || data.name) {
-        docSheet.getRange(targetRow, colMap.name).setValue(formatDocNameWithDR(data.doctor_name || data.name));
+        docSheet.getRange(targetRow, colMap.name).setValue(doctorNameForSheet(data.doctor_name || data.name, colMap));
       }
       if (data.speciality !== undefined || data.department !== undefined) {
         docSheet.getRange(targetRow, colMap.speciality).setValue(data.speciality || data.department || "");
@@ -4995,6 +5040,9 @@ function handleRequest(data) {
       });
     } catch (err) {
       return jsonResponse({ status: "error", message: err.toString() });
+    } finally {
+      try { SpreadsheetApp.flush(); } catch (eFlush) {}
+      editLock.releaseLock();
     }
   }
 
