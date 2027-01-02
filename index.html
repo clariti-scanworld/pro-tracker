@@ -4590,6 +4590,39 @@ function getCallSheet(overrideName) {
   return sheet;
 }
 
+// Saves an app speed summary to the "App Health" tab (created on first use, last 2000 rows kept)
+function logHealth(data) {
+  var lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(10000);
+    var ss = getCallsSpreadsheet();
+    var sheet = ss.getSheetByName("App Health");
+    if (!sheet) {
+      sheet = ss.insertSheet("App Health", ss.getSheets().length);
+      sheet.appendRow(["Time", "PRO", "Status", "Start (ms)", "Busy (ms)", "Sync (ms)", "Doctor list (ms)",
+        "Add doctor (ms)", "Directory (ms)", "Saved visits", "Doctors", "Storage (KB)", "Memory (GB)",
+        "Network", "App version", "Errors", "Device"]);
+      sheet.setFrozenRows(1);
+      sheet.getRange(1, 1, 1, 17).setFontWeight("bold").setBackground("#e2e8f0");
+    }
+    var num = function (v) { return (v === "" || v === null || v === undefined || isNaN(v)) ? "" : Number(v); };
+    var txt = function (v, max) { return (v || "").toString().slice(0, max).replace(/^[=+\-@]/, "'$&amp;"); };
+    var worst = Math.max(num(data.doctor_list_ms) || 0, num(data.add_doctor_ms) || 0, num(data.directory_ms) || 0);
+    var start = num(data.start_ms) || 0;
+    var status = (worst &gt; 2000 || start &gt; 15000) ? "Slow" : (worst &gt; 700 || start &gt; 6000) ? "Watch" : "OK";
+    if (data.errors) status += " + errors";
+    sheet.appendRow([new Date(), txt(data.rep_name, 60), status, num(data.start_ms), num(data.busy_ms), num(data.sync_ms),
+      num(data.doctor_list_ms), num(data.add_doctor_ms), num(data.directory_ms), num(data.saved_visits), num(data.doctors),
+      num(data.storage_kb), num(data.memory_gb), txt(data.network, 20), txt(data.app_version, 20), txt(data.errors, 400), txt(data.device, 160)]);
+    if (sheet.getLastRow() &gt; 2201) sheet.deleteRows(2, sheet.getLastRow() - 2001);
+    return jsonResponse({ status: "success" });
+  } catch (err) {
+    return jsonResponse({ status: "error", message: err.toString() });
+  } finally {
+    try { lock.releaseLock(); } catch (eLock) {}
+  }
+}
+
 function doGet(e) {
   return handleRequest(e ? e.parameter : {});
 }
@@ -4716,6 +4749,7 @@ function handleRequest(data) {
       return jsonResponse({
         status: "success",
         count: doctors.length,
+        health_log: true, // tells the app that log_health is supported
         doctors: doctors,
         sheet_name: docSheet.getName()
       });
@@ -5063,6 +5097,11 @@ function handleRequest(data) {
       status: "error",
       message: "Permission denied: Field executives do not have permission to delete doctors."
     });
+  }
+
+  // App health log: one short row per app session, kept in its own tab
+  if (action === 'log_health') {
+    return logHealth(data);
   }
 
   // 6. Test Connection & Ping
@@ -5939,6 +5978,67 @@ function jsonResponse(obj) {
         }
       })();
 
+      // ---- App health log ----
+      // Times the actions PROs notice and sends one short summary per session to the "App Health" tab.
+      // Sent only if the sheet script says it supports it: older scripts would save it as a visit.
+      // No doctor, patient or visit details are included.
+      const APP_VERSION = '2027.01.02';
+      const health = { supported: false, sent: false, times: {}, errors: [], longMs: 0, syncMs: null, startMs: null };
+
+      function healthTime(name, fn) {
+        const t0 = performance.now();
+        fn();
+        requestAnimationFrame(() => setTimeout(() => {
+          const ms = Math.round(performance.now() - t0);
+          health.times[name] = Math.max(health.times[name] || 0, ms);
+        }, 0));
+      }
+
+      window.addEventListener('error', e => {
+        if (health.errors.length < 3) health.errors.push(String(e.message || 'error').slice(0, 120));
+      });
+      try {
+        new PerformanceObserver(l => l.getEntries().forEach(e => { health.longMs += e.duration; }))
+          .observe({ type: 'longtask', buffered: true });
+      } catch (e) {} // not available on iPhone
+
+      function sendHealth() {
+        const url = settings.webhookUrl;
+        if (health.sent || !health.supported || !url || !url.startsWith('http')) return;
+        health.sent = true;
+        let storageKb = 0;
+        try {
+          for (let i = 0; i < localStorage.length; i++) {
+            const k = localStorage.key(i);
+            storageKb += (k.length + localStorage.getItem(k).length) / 1024;
+          }
+        } catch (e) {}
+        const net = navigator.connection || {};
+        fetch(url, {
+          method: 'POST',
+          keepalive: true,
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({
+            action: 'log_health',
+            rep_name: settings.repName || '',
+            app_version: APP_VERSION,
+            start_ms: health.startMs,
+            busy_ms: Math.round(health.longMs),
+            sync_ms: health.syncMs,
+            doctor_list_ms: health.times.doctor_list || '',
+            add_doctor_ms: health.times.add_doctor || '',
+            directory_ms: health.times.directory || '',
+            saved_visits: activities.length,
+            doctors: doctors.length,
+            storage_kb: Math.round(storageKb),
+            memory_gb: navigator.deviceMemory || '',
+            network: net.effectiveType || '',
+            device: navigator.userAgent.slice(0, 160),
+            errors: health.errors.join(' | ')
+          })
+        }).catch(() => {});
+      }
+
       // State
       let activities = [];
       let plannedVisits = [];
@@ -6269,6 +6369,13 @@ function jsonResponse(obj) {
         } else {
           updateHeaderDocCount();
         }
+
+        // Health summary: when the app is put away, or after 5 minutes of use
+        health.startMs = Math.round(performance.now());
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'hidden' && performance.now() > 20000) sendHealth();
+        });
+        setTimeout(sendHealth, 5 * 60 * 1000);
 
         // Refresh session duration ticker every 30s
         sessionTimerInterval = setInterval(updateActiveSessionTicker, 30000);
@@ -6873,12 +6980,18 @@ function jsonResponse(obj) {
         const trimmed = (query || '').trim().toLowerCase();
         const selectedClinic = (facilityNameInput.value || '').trim().toLowerCase();
 
+        const clinicGps = new Map();
+        doctors.forEach(od => {
+          const key = (od.clinic || '').toLowerCase();
+          if (key && od.latitude && !clinicGps.has(key)) clinicGps.set(key, od);
+        });
+
         const docsWithProximity = doctors.map(d => {
           let dist = null;
           if (currentGps.locked && currentGps.lat) {
             dist = getDistanceMeters(currentGps.lat, currentGps.lng, d.latitude, d.longitude);
             if (dist === null && d.clinic) {
-              const matchingClinicDoc = doctors.find(od => od.clinic && od.clinic.toLowerCase() === d.clinic.toLowerCase() && od.latitude);
+              const matchingClinicDoc = clinicGps.get(d.clinic.toLowerCase());
               if (matchingClinicDoc) {
                 dist = getDistanceMeters(currentGps.lat, currentGps.lng, matchingClinicDoc.latitude, matchingClinicDoc.longitude);
               }
@@ -6908,14 +7021,14 @@ function jsonResponse(obj) {
 
           // Hide the names of the doctors who have been met already today (Requirement 7)
           const metDocIdsToday = new Set(
-            activities
-              .filter(a => isTodayActivity(a) && (a.met_status === 'Met Doctor' || a.met_status === 'Met'))
+            getTodayActivities()
+              .filter(a => (a.met_status === 'Met Doctor' || a.met_status === 'Met'))
               .map(a => a.doctor_id)
               .filter(Boolean)
           );
           const metDocNamesToday = new Set(
-            activities
-              .filter(a => isTodayActivity(a) && (a.met_status === 'Met Doctor' || a.met_status === 'Met'))
+            getTodayActivities()
+              .filter(a => (a.met_status === 'Met Doctor' || a.met_status === 'Met'))
               .map(a => (a.doctor_name || '').replace(/^(DR\.?|DR)\s+/i, '').trim().toLowerCase())
               .filter(Boolean)
           );
@@ -7005,13 +7118,13 @@ function jsonResponse(obj) {
             ? (selectedClinic ? `All Other Doctors (${secondaryDocs.length})` : `All Doctors (${secondaryDocs.length})`)
             : `All Doctors (${secondaryDocs.length})`;
           html += `<div class="dropdown-group-header">${headerTitle}</div>`;
-          const displayDocs = (!trimmed && secondaryDocs.length > 35) ? secondaryDocs.slice(0, 35) : secondaryDocs;
+          const displayDocs = secondaryDocs.slice(0, 35);
           displayDocs.forEach(d => {
             const isNear = d.distance !== null && d.distance <= 500;
             html += renderDoctorDropdownItem(d, isNear);
           });
-          if (!trimmed && secondaryDocs.length > 35) {
-            html += `<div style="padding: 6px 12px; font-size: 0.72rem; color: var(--slate-500); text-align: center; background: #f8fafc;">Type doctor or specialty name to filter all ${secondaryDocs.length} doctors...</div>`;
+          if (secondaryDocs.length > 35) {
+            html += `<div style="padding: 6px 12px; font-size: 0.72rem; color: var(--slate-500); text-align: center; background: #f8fafc;">${trimmed ? `Showing 35 of ${secondaryDocs.length}. Type more of the name to narrow it down.` : `Type doctor or specialty name to filter all ${secondaryDocs.length} doctors...`}</div>`;
           }
         }
 
@@ -7049,7 +7162,17 @@ function jsonResponse(obj) {
         }
       }
 
+      // Let the keyboard or the typed letter appear first, then draw the list
+      let doctorDropdownTimer = null;
+      function scheduleDoctorDropdown(delay) {
+        clearTimeout(doctorDropdownTimer);
+        doctorDropdownTimer = setTimeout(() => {
+          healthTime('doctor_list', () => renderDoctorDropdown(doctorNameInput.value));
+        }, delay);
+      }
+
       function closeDoctorDropdown() {
+        clearTimeout(doctorDropdownTimer);
         if (doctorDropdownList) doctorDropdownList.style.display = 'none';
       }
 
@@ -7062,7 +7185,7 @@ function jsonResponse(obj) {
         const proxTag = isNearby && d.distance !== null ? `<span class="proximity-badge">📍 ${d.distance}m</span>` : '';
 
         const cleanDName = (d.name || '').replace(/^(DR\.?|DOCTOR)\s*/i, '').trim().toUpperCase();
-        const isVisitedToday = activities.some(a => isTodayActivity(a) && ((d.id && a.doctor_id === d.id) || ((a.doctor_name || '').replace(/^(DR\.?|DOCTOR)\s*/i, '').trim().toUpperCase() === cleanDName)));
+        const isVisitedToday = getTodayActivities().some(a => ((d.id && a.doctor_id === d.id) || ((a.doctor_name || '').replace(/^(DR\.?|DOCTOR)\s*/i, '').trim().toUpperCase() === cleanDName)));
         const visitedTag = isVisitedToday ? `<span style="background: #fef2f2; border: 1px solid #fca5a5; color: #b91c1c; border-radius: 4px; font-size: 0.64rem; font-weight: 800; padding: 1px 5px;">✓ Visited Today</span>` : '';
 
         return `
@@ -7236,7 +7359,7 @@ function jsonResponse(obj) {
 
         // Check if doctor has already been visited today
         const cleanDocName = (doc.name || '').replace(/^(DR\.?|DOCTOR)\s*/i, '').trim().toUpperCase();
-        const existingCall = activities.find(a => isTodayActivity(a) && ((doc.id && a.doctor_id === doc.id) || ((a.doctor_name || '').replace(/^(DR\.?|DOCTOR)\s*/i, '').trim().toUpperCase() === cleanDocName)));
+        const existingCall = getTodayActivities().find(a => ((doc.id && a.doctor_id === doc.id) || ((a.doctor_name || '').replace(/^(DR\.?|DOCTOR)\s*/i, '').trim().toUpperCase() === cleanDocName)));
 
         const duplicateBannerHtml = existingCall ? `
           <div style="background: #fef2f2; border: 1.5px solid #f87171; border-radius: 8px; padding: 9px 12px; margin-bottom: 8px; color: #991b1b; font-size: 0.78rem; font-weight: 700; display: flex; align-items: center; gap: 8px; line-height: 1.4;">
@@ -7611,8 +7734,7 @@ function jsonResponse(obj) {
         const docId = String(doc.id || '');
         const cleanName = (doc.name || '').replace(/^(DR\.?|DR)\s+/i, '').trim().toLowerCase();
 
-        const todayVisits = activities.filter(act => {
-          if (!isTodayActivity(act)) return false;
+        const todayVisits = getTodayActivities().filter(act => {
           if (act.met_status !== 'Met Doctor' && act.met_status !== 'Met') return false;
           if (docId && act.doctor_id && String(act.doctor_id) === docId) return true;
           const actName = (act.doctor_name || '').replace(/^(DR\.?|DR)\s+/i, '').trim().toLowerCase();
@@ -7759,7 +7881,7 @@ function jsonResponse(obj) {
       // DAILY TARGET PROGRESS & CELEBRATION
       // ==========================================
       function updateDailyTargetProgress(previousCount = null) {
-        const todayActivities = activities.filter(isTodayActivity);
+        const todayActivities = getTodayActivities();
         const count = todayActivities.length;
         const target = 15;
         const percent = Math.min(100, Math.round((count / target) * 100));
@@ -7823,8 +7945,26 @@ function jsonResponse(obj) {
       // ==========================================
       // PENDING VISITS TAB (Item 11)
       // ==========================================
+      // Long lists are drawn a page at a time, with a "Show more" button
+      const LIST_PAGE = 50;
+      const listLimits = { pending: LIST_PAGE, suggested: LIST_PAGE, directory: LIST_PAGE };
+      function addShowMore(container, total, key, render) {
+        const left = total - listLimits[key];
+        if (left <= 0) return;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'secondary-btn';
+        btn.style.cssText = 'width: 100%; margin-top: 8px; padding: 10px;';
+        btn.textContent = `Show more (${left} left)`;
+        btn.addEventListener('click', () => {
+          listLimits[key] += LIST_PAGE;
+          render();
+        });
+        container.appendChild(btn);
+      }
+
       function renderPendingVisits() {
-        if (!pendingVisitsList) return;
+        if (!pendingVisitsList || currentAppPage !== 'pagePlanningView') return; // drawn when the Planning page opens
         const now = new Date();
         const monthName = now.toLocaleString('default', { month: 'long', year: 'numeric' });
         if (pendingMonthLabel) {
@@ -7832,18 +7972,13 @@ function jsonResponse(obj) {
         }
 
         // Doctors who have 0 visits in the current calendar month
-        let list = doctors.filter(doc => getDoctorMonthVisits(doc) === 0);
+        let list = doctors.filter(doc => getDoctorMonthVisits(doc) === 0); // all 0, so no visit sort needed
 
         // Sort: Priority (High -> Moderate -> Low), then in same priority, least visits (0 first), then doctor name
         list.sort((a, b) => {
           const wA = getPriorityWeight(a);
           const wB = getPriorityWeight(b);
           if (wA !== wB) return wA - wB; // High=1, Moderate=2, Low=3
-
-          const vA = getDoctorMonthVisits(a);
-          const vB = getDoctorMonthVisits(b);
-          if (vA !== vB) return vA - vB;
-
           return (a.name || '').localeCompare(b.name || '');
         });
 
@@ -7862,7 +7997,7 @@ function jsonResponse(obj) {
           return;
         }
 
-        pendingVisitsList.innerHTML = list.map(doc => {
+        pendingVisitsList.innerHTML = list.slice(0, listLimits.pending).map(doc => {
           const priority = getDoctorPriority(doc);
           const priorityClass = `priority-badge-${priority.toLowerCase()}`;
           const priorityTarget = priority === 'High' ? '4 visits/mo' : (priority === 'Low' ? '1 visit/mo' : '2 visits/mo');
@@ -7893,6 +8028,7 @@ function jsonResponse(obj) {
             </div>
           `;
         }).join('');
+        addShowMore(pendingVisitsList, list.length, 'pending', renderPendingVisits);
 
         pendingVisitsList.querySelectorAll('.select-for-visit-btn').forEach(btn => {
           btn.addEventListener('click', (e) => {
@@ -7910,7 +8046,7 @@ function jsonResponse(obj) {
       // SUGGESTED DOCTORS TAB (Item 8)
       // ==========================================
       function renderSuggestedDoctors() {
-        if (!suggestedDoctorsList) return;
+        if (!suggestedDoctorsList || currentAppPage !== 'pagePlanningView') return; // drawn when the Planning page opens
         const now = new Date();
         const hasUserGps = currentGps.locked && currentGps.lat && currentGps.lng;
 
@@ -8007,7 +8143,7 @@ function jsonResponse(obj) {
           return;
         }
 
-        suggestedDoctorsList.innerHTML = list.map(({ doc, coords, dist, avail, monthVisits, priority }) => {
+        suggestedDoctorsList.innerHTML = list.slice(0, listLimits.suggested).map(({ doc, coords, dist, avail, monthVisits, priority }) => {
           const cleanClinic = (doc.clinic && doc.clinic.toLowerCase() !== 'undefined') ? doc.clinic : 'Clinic';
           const priorityClass = `priority-badge-${priority.toLowerCase()}`;
           let distBadge = '';
@@ -8053,6 +8189,7 @@ function jsonResponse(obj) {
             </div>
           `;
         }).join('');
+        addShowMore(suggestedDoctorsList, list.length, 'suggested', renderSuggestedDoctors);
 
         suggestedDoctorsList.querySelectorAll('.select-for-visit-btn').forEach(btn => {
           btn.addEventListener('click', (e) => {
@@ -8952,8 +9089,16 @@ function jsonResponse(obj) {
         });
       }
 
+      let lastDirectoryQuery = '';
       function renderDirectoryList(query = '') {
+        // Only draw the list while it is on screen; switchDirectoryTab draws it when it opens
+        const allDocsPanel = document.getElementById('tab-all-docs');
+        if (!doctorsDirectoryModal.classList.contains('show') || !allDocsPanel || !allDocsPanel.classList.contains('active')) return;
         const trimmed = (query || '').trim().toLowerCase();
+        if (trimmed !== lastDirectoryQuery) {
+          lastDirectoryQuery = trimmed;
+          listLimits.directory = LIST_PAGE;
+        }
         let filtered = doctors;
         if (trimmed) {
           filtered = doctors.filter(d => 
@@ -8967,7 +9112,9 @@ function jsonResponse(obj) {
         }
 
         if (dirFilteredCountText) {
-          dirFilteredCountText.textContent = `Showing ${filtered.length} of ${doctors.length} doctors`;
+          dirFilteredCountText.textContent = filtered.length === doctors.length
+            ? `${doctors.length} doctors`
+            : `${filtered.length} of ${doctors.length} doctors match`;
         }
 
         if (filtered.length === 0) {
@@ -8985,7 +9132,7 @@ function jsonResponse(obj) {
           return;
         }
 
-        dirDoctorsList.innerHTML = filtered.map(d => {
+        dirDoctorsList.innerHTML = filtered.slice(0, listLimits.directory).map(d => {
           const coords = getDoctorCoordinates(d);
           const hasGps = coords.hasGps;
           const gpsIconClass = hasGps ? 'mini-icon-btn gps-active' : 'mini-icon-btn';
@@ -9068,6 +9215,7 @@ function jsonResponse(obj) {
             </div>
           `;
         }).join('');
+        addShowMore(dirDoctorsList, filtered.length, 'directory', () => renderDirectoryList(dirSearchInput ? dirSearchInput.value : ''));
 
         dirDoctorsList.querySelectorAll('.dir-doctor-card').forEach(card => {
           const docId = card.getAttribute('data-doc-id');
@@ -9316,6 +9464,7 @@ function jsonResponse(obj) {
           let fetched = null;
           let fetchErrorMsg = '';
 
+          const syncStart = performance.now();
           // 1. Try GET first (standard, fast, follows 302 redirects cleanly with CORS)
           try {
             const getUrl = url + (url.includes('?') ? '&' : '?') + 
@@ -9330,6 +9479,7 @@ function jsonResponse(obj) {
               const res = await resp.json();
               if (res && res.status === 'success' && Array.isArray(res.doctors)) {
                 fetched = res.doctors;
+                health.supported = res.health_log === true;
               } else if (res && res.status === 'error') {
                 fetchErrorMsg = res.message || 'Google Sheet returned error';
               }
@@ -9358,6 +9508,7 @@ function jsonResponse(obj) {
                 const res = await resp.json();
                 if (res && res.status === 'success' && Array.isArray(res.doctors)) {
                   fetched = res.doctors;
+                  health.supported = res.health_log === true;
                 } else if (res && res.status === 'error') {
                   fetchErrorMsg = res.message || fetchErrorMsg;
                 }
@@ -9369,6 +9520,7 @@ function jsonResponse(obj) {
           }
 
           if (Array.isArray(fetched)) {
+            health.syncMs = Math.round(performance.now() - syncStart);
             if (fetched.length === 0) {
               if (doctors.length > 0) {
                 showToast('Google Sheet connected, but 0 doctors found in sheet. Preserved your local doctors.', 'warning');
@@ -9409,7 +9561,7 @@ function jsonResponse(obj) {
             saveDoctors();
             updateHeaderDocCount();
             renderDirectoryList(dirSearchInput ? dirSearchInput.value : '');
-            if (doctorDropdownList) renderDoctorDropdown(doctorNameInput ? doctorNameInput.value : '');
+            if (doctorDropdownList && doctorDropdownList.style.display === 'block') renderDoctorDropdown(doctorNameInput ? doctorNameInput.value : '');
             renderVisitPlanning();
             renderPendingVisits();
             renderSuggestedDoctors();
@@ -9466,9 +9618,10 @@ function jsonResponse(obj) {
 
       function openDoctorDirectoryModal(tab = 'tab-all-docs') {
         vibrate(25);
-        doctorsDirectoryModal.classList.add('show');
-        switchDirectoryTab(tab);
-        renderDirectoryList(dirSearchInput ? dirSearchInput.value : '');
+        healthTime(tab === 'tab-add' ? 'add_doctor' : 'directory', () => {
+          doctorsDirectoryModal.classList.add('show');
+          switchDirectoryTab(tab);
+        });
       }
 
       function closeDoctorDirectoryModal() {
@@ -9482,6 +9635,7 @@ function jsonResponse(obj) {
         document.querySelectorAll('.tab-content-panel').forEach(panel => {
           panel.classList.toggle('active', panel.id === tabId);
         });
+        if (tabId === 'tab-all-docs') renderDirectoryList(dirSearchInput ? dirSearchInput.value : '');
       }
 
       // Sync Pill Status
@@ -10821,6 +10975,7 @@ _Please confirm receipt and share progress once completed. Thank you!_`;
         }
       }
 
+      let lastSuggestedGps = null;
       function onGpsSuccess(pos, notify = true) {
         const coords = pos.coords;
         currentGps.lat = coords.latitude;
@@ -10838,7 +10993,12 @@ _Please confirm receipt and share progress once completed. Thank you!_`;
         if (gpsOffBannerStrip) gpsOffBannerStrip.style.display = 'none';
         closeGpsOffModal();
         updateGpsUI();
-        renderSuggestedDoctors();
+        // GPS reports every few seconds; only redraw after a real move
+        const moved = lastSuggestedGps ? getDistanceMeters(lastSuggestedGps.lat, lastSuggestedGps.lng, currentGps.lat, currentGps.lng) : null;
+        if (currentAppPage === 'pagePlanningView' && (moved === null || moved > 25)) {
+          lastSuggestedGps = { lat: currentGps.lat, lng: currentGps.lng };
+          renderSuggestedDoctors();
+        }
 
         if (notify) {
           vibrate(25);
@@ -11244,7 +11404,7 @@ _Please confirm receipt and share progress once completed. Thank you!_`;
 
       // Update UI (Timeline & Metrics - No shifts or punches)
       function updateUI() {
-        const todayActivities = activities.filter(isTodayActivity);
+        const todayActivities = getTodayActivities();
 
         // Metrics (Doctor calls only)
         const metCount = todayActivities.filter(a => a.met_status === 'Met Doctor').length;
@@ -11376,6 +11536,17 @@ _Please confirm receipt and share progress once completed. Thank you!_`;
       }
 
       // Check if an activity belongs to today (supporting toDateString, ISO strings, timestamps, and legacy records)
+      // Today's visits, worked out once and reused. The phone keeps its full visit history, and
+      // re-checking all of it for every doctor on screen made the app slower with every visit logged.
+      let todayCache = { day: '', src: null, len: -1, list: [] };
+      function getTodayActivities() {
+        const day = new Date().toDateString();
+        if (todayCache.day !== day || todayCache.src !== activities || todayCache.len !== activities.length) {
+          todayCache = { day, src: activities, len: activities.length, list: activities.filter(isTodayActivity) };
+        }
+        return todayCache.list;
+      }
+
       function isTodayActivity(a) {
         if (!a) return false;
         const now = new Date();
@@ -11862,9 +12033,7 @@ _Please confirm receipt and share progress once completed. Thank you!_`;
 
         // Doctor Name Combobox Events
         if (doctorNameInput) {
-          doctorNameInput.addEventListener('focus', () => {
-            renderDoctorDropdown(doctorNameInput.value);
-          });
+          doctorNameInput.addEventListener('focus', () => scheduleDoctorDropdown(60));
           doctorNameInput.addEventListener('input', () => {
             const val = doctorNameInput.value.trim();
             if (clearDoctorBtn) clearDoctorBtn.style.display = val ? 'flex' : 'none';
@@ -11875,7 +12044,7 @@ _Please confirm receipt and share progress once completed. Thank you!_`;
               const hasDoctor = !!(selectedDoctor || val.length > 0);
               doctorCallDetailsSection.style.display = hasDoctor ? 'block' : 'none';
             }
-            renderDoctorDropdown(doctorNameInput.value);
+            scheduleDoctorDropdown(120);
           });
         }
         if (doctorDropdownToggleBtn) {
@@ -11962,8 +12131,10 @@ _Please confirm receipt and share progress once completed. Thank you!_`;
 
         // Directory Search Input
         if (dirSearchInput) {
+          let dirSearchTimer = null;
           dirSearchInput.addEventListener('input', () => {
-            renderDirectoryList(dirSearchInput.value);
+            clearTimeout(dirSearchTimer);
+            dirSearchTimer = setTimeout(() => renderDirectoryList(dirSearchInput.value), 150);
           });
         }
 
