@@ -4750,6 +4750,7 @@ function handleRequest(data) {
         status: "success",
         count: doctors.length,
         health_log: true, // tells the app that log_health is supported
+        visit_resend: true, // tells the app that repeat visit saves are ignored
         doctors: doctors,
         sheet_name: docSheet.getName()
       });
@@ -5147,8 +5148,27 @@ function handleRequest(data) {
   }
 
   // 7. Log Visit Calls
+  // The sheet is not read around the new row: reading makes the script wait for every formula to recalculate.
+  var visitKey = data.id ? ("visit_" + data.id + "_" + plainText(data.rep_name)).slice(0, 240) : "";
+  var visitCache = CacheService.getScriptCache();
   try {
-    var callSheet = getCallSheet(data.calls_sheet_name || CALLS_SHEET_NAME);
+    var seen = visitKey ? visitCache.get(visitKey) : null;
+    if (seen === "done") {
+      return jsonResponse({ status: "success", duplicate: true, message: "Visit was already saved" });
+    }
+    if (seen === "saving") {
+      return jsonResponse({ status: "pending", message: "Visit is still being saved" });
+    }
+    // Kept longer than a script can run, so a resend never overlaps the first attempt
+    if (visitKey) visitCache.put(visitKey, "saving", 600);
+
+    var callsName = data.calls_sheet_name || CALLS_SHEET_NAME;
+    var callSheet = getCallsSpreadsheet().getSheetByName(callsName) || getCallSheet(callsName);
+    if (data.resend && visitAlreadySaved(callSheet, data)) {
+      if (visitKey) visitCache.put(visitKey, "done", 21600);
+      return jsonResponse({ status: "success", duplicate: true, message: "Visit was already saved" });
+    }
+
     var callLat = (data.latitude !== undefined && data.latitude !== "") ? data.latitude : "";
     var callLng = (data.longitude !== undefined && data.longitude !== "") ? data.longitude : "";
     var callMapUrl = data.maps_url || (callLat && callLng ? ("https://www.google.com/maps?q=" + callLat + "," + callLng) : "");
@@ -5171,15 +5191,43 @@ function handleRequest(data) {
       data.accuracy_meters || "",
       callMapUrl
     ]);
-    return jsonResponse({
-      status: "success",
-      message: "Call logged successfully in Visit Data sheet",
-      sheet_name: callSheet.getName(),
-      row_count: callSheet.getLastRow()
-    });
+    if (visitKey) visitCache.put(visitKey, "done", 21600);
+    return jsonResponse({ status: "success", message: "Call logged successfully in Visit Data sheet" });
   } catch (err) {
+    if (visitKey) { try { visitCache.remove(visitKey); } catch (eCache) {} }
     return jsonResponse({ status: "error", message: err.toString() });
   }
+}
+
+// Letters and digits only, for comparing names typed or saved slightly differently
+function plainText(v) {
+  return (v || "").toString().toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+// "1:05 PM" or "13:05" -> minutes since midnight, or null
+function timeToMinutes(v) {
+  var m = (v || "").toString().match(/(\d{1,2}):(\d{2})(?::\d{2})?\s*([ap]m)?/i);
+  if (!m) return null;
+  var h = Number(m[1]);
+  if (m[3]) h = (h % 12) + (m[3].toLowerCase() === "pm" ? 12 : 0);
+  return h * 60 + Number(m[2]);
+}
+
+// Resends only: is this visit (same day, PRO, doctor and leaving time) already in the sheet?
+function visitAlreadySaved(sheet, data) {
+  var last = sheet.getLastRow();
+  if (last &lt; 2) return false;
+  var first = Math.max(2, last - 1499);
+  var rows = sheet.getRange(first, 1, last - first + 1, 11).getDisplayValues();
+  var day = plainText(data.date_str), doc = plainText(data.doctor_name), rep = plainText(data.rep_name);
+  var left = timeToMinutes(data.left_time);
+  for (var i = rows.length - 1; i >= 0; i--) {
+    var r = rows[i];
+    if (plainText(r[0]) !== day || plainText(r[4]) !== doc || plainText(r[10]) !== rep) continue;
+    var savedLeft = timeToMinutes(r[2]);
+    if (left === null || savedLeft === null || left === savedLeft) return true;
+  }
+  return false;
 }
 
 function jsonResponse(obj) {
@@ -5982,7 +6030,7 @@ function jsonResponse(obj) {
       // Times the actions PROs notice and sends one short summary per session to the "App Health" tab.
       // Sent only if the sheet script says it supports it: older scripts would save it as a visit.
       // No doctor, patient or visit details are included.
-      const APP_VERSION = '2027.01.02';
+      const APP_VERSION = '2027.01.02b';
       const health = { supported: false, sent: false, times: {}, errors: [], longMs: 0, syncMs: null, startMs: null };
 
       function healthTime(name, fn) {
@@ -6034,7 +6082,7 @@ function jsonResponse(obj) {
             memory_gb: navigator.deviceMemory || '',
             network: net.effectiveType || '',
             device: navigator.userAgent.slice(0, 160),
-            errors: health.errors.join(' | ')
+            errors: health.errors.concat(waitingVisits().length ? [waitingVisits().length + ' visits waiting to send'] : []).join(' | ')
           })
         }).catch(() => {});
       }
@@ -6376,6 +6424,11 @@ function jsonResponse(obj) {
           if (document.visibilityState === 'hidden' && performance.now() > 20000) sendHealth();
         });
         setTimeout(sendHealth, 5 * 60 * 1000);
+
+        // Resend visits the sheet has not confirmed: shortly after opening, when back online, then every 2 minutes
+        setTimeout(resendWaitingVisits, 20000);
+        window.addEventListener('online', resendWaitingVisits);
+        setInterval(resendWaitingVisits, 2 * 60 * 1000);
 
         // Refresh session duration ticker every 30s
         sessionTimerInterval = setInterval(updateActiveSessionTicker, 30000);
@@ -9480,6 +9533,7 @@ function jsonResponse(obj) {
               if (res && res.status === 'success' && Array.isArray(res.doctors)) {
                 fetched = res.doctors;
                 health.supported = res.health_log === true;
+                visitResendSupported = res.visit_resend === true;
               } else if (res && res.status === 'error') {
                 fetchErrorMsg = res.message || 'Google Sheet returned error';
               }
@@ -9509,6 +9563,7 @@ function jsonResponse(obj) {
                 if (res && res.status === 'success' && Array.isArray(res.doctors)) {
                   fetched = res.doctors;
                   health.supported = res.health_log === true;
+                visitResendSupported = res.visit_resend === true;
                 } else if (res && res.status === 'error') {
                   fetchErrorMsg = res.message || fetchErrorMsg;
                 }
@@ -11086,36 +11141,82 @@ _Please confirm receipt and share progress once completed. Thank you!_`;
         showToast(`Clinic visit concluded at ${format12h(departTime)} (${durationMins}m spent)${countMsg}!`, 'success');
       }
 
-      // Network Post with no-cors support for Google Apps Script Web App
-      async function postPayloadToWebhook(payload) {
+      // Sends one visit to the sheet and reads the reply, so "Synced" means the sheet really saved it
+      async function postPayloadToWebhook(payload, isResend = false) {
         if (!settings.webhookUrl || !settings.webhookUrl.startsWith('http')) {
           return { success: true, localOnly: true };
         }
 
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 60000);
         try {
-          const controller = new AbortController();
-          const timeoutId = setTimeout(() => controller.abort(), 8000); // 8s network timeout
-          const postBody = {
-            action: 'log_visit',
-            ...payload,
-            doctor_sheet_name: 'Doctor List',
-            calls_sheet_name: 'Visit Data'
-          };
-          await fetch(settings.webhookUrl, {
+          const resp = await fetch(settings.webhookUrl, {
             method: 'POST',
-            mode: 'no-cors',
-            cache: 'no-cache',
+            cache: 'no-store',
             headers: {
               'Content-Type': 'text/plain;charset=utf-8'
             },
-            body: JSON.stringify(postBody),
+            body: JSON.stringify({
+              action: 'log_visit',
+              ...payload,
+              resend: isResend,
+              doctor_sheet_name: 'Doctor List',
+              calls_sheet_name: 'Visit Data'
+            }),
             signal: controller.signal
           });
-          clearTimeout(timeoutId);
-          return { success: true, localOnly: false };
+          const res = await resp.json();
+          return { success: res.status === 'success', localOnly: false, error: res.message };
         } catch (err) {
           console.warn('Webhook post notice:', err);
           return { success: false, error: err.toString() };
+        } finally {
+          clearTimeout(timeoutId);
+        }
+      }
+
+      // ---- Visits waiting to send ----
+      // Resends happen only when the sheet script ignores repeats; older scripts would save the visit twice.
+      const RESEND_DAYS = 7;
+      let visitResendSupported = false;
+      let resendRunning = false;
+      const visitsBeingSent = new Set();
+
+      function waitingVisits() {
+        const oldest = Date.now() - RESEND_DAYS * 24 * 60 * 60 * 1000;
+        return activities.filter(a => a && a.synced === false && a.id && a.doctor_name && new Date(a.timestamp).getTime() > oldest);
+      }
+
+      async function sendVisit(record, isResend) {
+        if (visitsBeingSent.has(record.id)) return false;
+        visitsBeingSent.add(record.id);
+        try {
+          const result = await postPayloadToWebhook(record, isResend);
+          if (!result.success || result.localOnly) return false;
+          // Look it up again: the list may have been reloaded while sending
+          const current = activities.find(a => a && a.id === record.id);
+          if (current) {
+            current.synced = true;
+            saveActivities();
+            updateUI();
+          }
+          return true;
+        } finally {
+          visitsBeingSent.delete(record.id);
+        }
+      }
+
+      async function resendWaitingVisits() {
+        if (resendRunning || !visitResendSupported || navigator.onLine === false) return;
+        resendRunning = true;
+        try {
+          // Oldest first, one at a time; stop at the first failure and try again later
+          for (const record of waitingVisits().reverse()) {
+            if (visitsBeingSent.has(record.id)) continue;
+            if (!(await sendVisit(record, true))) break;
+          }
+        } finally {
+          resendRunning = false;
         }
       }
 
@@ -11366,13 +11467,7 @@ _Please confirm receipt and share progress once completed. Thank you!_`;
           }
 
           // 2. Sync to Google Sheet Webhook in background without blocking UI
-          postPayloadToWebhook(record).then(syncResult => {
-            if (syncResult && syncResult.success && !syncResult.localOnly) {
-              record.synced = true;
-              saveActivities();
-              updateUI();
-            }
-          }).catch(err => {
+          sendVisit(record, false).catch(err => {
             console.warn('Background webhook sync notice:', err);
           });
         } catch (err) {
@@ -11489,7 +11584,7 @@ _Please confirm receipt and share progress once completed. Thank you!_`;
           const mapsUrl = item.maps_url || (item.latitude ? `https://www.google.com/maps?q=${item.latitude},${item.longitude}` : '#');
           const syncIcon = item.synced
             ? `<span class="sync-status-icon synced" title="Synced to Webhook">&#10003; Synced</span>`
-            : `<span class="sync-status-icon local" title="Saved locally">&#9679; Local</span>`;
+            : `<span class="sync-status-icon local" title="Saved on this phone, not yet confirmed by the sheet">&#9679; Waiting to send</span>`;
 
           return `
             <article class="timeline-item">
